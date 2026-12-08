@@ -18,9 +18,11 @@ from pathlib import Path
 
 from flask import (
     Flask, jsonify, request, send_from_directory, abort,
+    send_file, g,
 )
 
 from .apng import APNGError, process_apng, load_manifest
+from .clip import ClipError, build_clip_apng
 
 LOG = logging.getLogger("apng-picker")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -207,7 +209,95 @@ def create_app(data_dir: str | os.PathLike | None = None) -> Flask:
             abort(404, description="该任务没有封面")
         return _send_entry_png(manifest, entry, mode="cover")
 
+    # -------------------------------------------------------- 选段 APNG 短片
+    @app.get("/api/jobs/<jid>/clip.apng")
+    @app.post("/api/jobs/<jid>/clip.apng")
+    def clip_apng(jid: str):
+        """导播填首尾动画帧号，下载可独立播放的 APNG 短片。
+
+        范围非法（越界/首帧晚于尾帧）→ 400 提示重选；
+        选段内已存 PNG 缺失/截断/CRC/SHA-256 不符 → 422，带原动画帧号，整段拒发；
+        同一任务的完好选段不受影响，仍可下载。
+        """
+        job_dir = _job_dir_or_404(jid)
+        manifest = load_manifest(job_dir)
+        total = manifest.get("animation_frame_count", 0)
+
+        args = request.args if request.method == "GET" else (
+            request.form if request.form else request.args)
+
+        def parse_no(name: str):
+            raw = args.get(name)
+            try:
+                return int(raw)
+            except (TypeError, ValueError):
+                return None
+
+        first_no, last_no = parse_no("first"), parse_no("last")
+        if first_no is None or last_no is None:
+            return jsonify(ok=False, error={
+                "code": "CLIP_BAD_RANGE",
+                "message": "缺少首帧/尾帧参数：请用整数动画帧号 first、last 提交"
+                           f"（有效范围 1..{total}）。",
+                "detail": {"first": args.get("first"), "last": args.get("last"),
+                           "total_frames": total},
+            }), 400
+
+        if first_no < 1 or last_no < 1 or first_no > total or last_no > total \
+                or first_no > last_no:
+            return jsonify(ok=False, error={
+                "code": "CLIP_BAD_RANGE",
+                "message": f"选帧范围非法：首帧 {first_no}、尾帧 {last_no}，"
+                           f"有效动画帧号为 1..{total}，且首帧不得晚于尾帧；请重新选择。",
+                "detail": {"first": first_no, "last": last_no,
+                           "total_frames": total},
+            }), 400
+
+        clips_dir = job_dir / "clips"
+        clips_dir.mkdir(parents=True, exist_ok=True)
+        out_path = clips_dir / f"clip-{first_no:04d}-{last_no:04d}.apng"
+        try:
+            info = build_clip_apng(manifest, job_dir, first_no, last_no, out_path)
+        except ClipError as exc:
+            # 整段拒发：返回原动画帧号；同一任务其它完好选段仍可正常导出
+            status = 400 if exc.code == "CLIP_BAD_RANGE" else 422
+            LOG.warning("job=%s 选段 %d..%d 拒发：[%s] frame_no=%s %s",
+                        jid, first_no, last_no, exc.code, exc.frame_no, exc.message)
+            return jsonify(ok=False, error=exc.to_dict()), status
+
+        LOG.info("job=%s 导出 APNG 短片 帧 %d..%d（%d 帧，%d 字节）",
+                 jid, first_no, last_no, info["frames"], info["bytes"])
+        download_name = f"apng-clip-{jid}-anim-{first_no:03d}-{last_no:03d}.apng"
+        response = send_file(
+            out_path, mimetype="image/apng", as_attachment=True,
+            download_name=download_name, max_age=0, conditional=True,
+        )
+
+        # 响应发送完成（含客户端中断）后删除临时短片；任务目录只长期保留逐帧
+        # PNG 与 manifest，短片每次按需重新封装，避免磁盘堆积。
+        def _cleanup():
+            try:
+                out_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        g.setdefault("_cleanups", []).append(_cleanup)
+        return response
+
     # ------------------------------------------------------------ 错误处理
+    @app.after_request
+    def _run_request_cleanups(response):
+        """执行视图函数挂在 ``g._cleanups`` 上的一次性清理（如删除临时短片）。"""
+        cleanups = getattr(g, "_cleanups", None)
+        if cleanups:
+            for fn in cleanups:
+                try:
+                    fn()
+                except Exception:  # 清理失败不影响已生成的响应
+                    LOG.exception("请求结束清理失败")
+            g._cleanups = []
+        return response
+
     @app.errorhandler(413)
     def too_large(_exc):
         return jsonify(ok=False, error={

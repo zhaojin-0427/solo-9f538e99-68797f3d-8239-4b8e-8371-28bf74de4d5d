@@ -6,7 +6,12 @@ __pycache__/
 .pytest_cache/
 data/
 .selftest-data/
+.clip-repro-data/
+.inject-data/
+.cleanup-data/
+.ui-data/
 samples/
 selftest_result.json
+clip_repro_result.json
 /tmp/
 *.log

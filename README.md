@@ -1,13 +1,19 @@
-# APNG 选帧台 · 旧字幕机待机图导出（Flask）
+# APNG 选帧台 · 旧字幕机待机图导出 / 联播短片选段导出（Flask）
 
 旧字幕机只认静态 PNG。导播在网页上传 APNG 片头后，可以**来回选帧、预览、下载**
 按 APNG 混合/处置规则还原出来的**整幅、含透明度的 8 位 RGBA PNG**。
-服务对坏文件整片拒收并给出中文原因，且单个坏文件不会影响后续上传。
+联播台只需片头一段：导播在选帧页填**首/尾动画帧号**，即可下载一段
+**可独立播放的 APNG 短片**（每帧整幅 RGBA，从依赖前帧的局部帧起播也成立，
+逐帧延时保留原分子/分母）。服务对坏文件整片拒收、对选段内损坏的已存 PNG
+**报出原动画帧号并整段拒发**，且同一任务的完好选段仍可下载；单个坏文件
+不会影响后续上传。
 
-- 后端：Flask 3 + gunicorn；APNG/PNG 解析、反滤波、合成、PNG 编码全部用
-  **Python 标准库**实现（`app/apng.py`），不依赖 Pillow/ImageMagick 运行。
+- 后端：Flask 3 + gunicorn；APNG/PNG 解析、反滤波、合成、PNG 编码、短片
+  封装全部用 **Python 标准库**实现（`app/apng.py`、`app/clip.py`），
+  不依赖 Pillow/ImageMagick 运行。
 - 前端：原生 HTML/CSS/JS（无构建步骤、无外部 CDN），拖放上传、进度、
-  封面卡、大预览、上一帧/下一帧/首尾/跳号/键盘方向键/自动播放、胶片条、下载。
+  封面卡、大预览、上一帧/下一帧/首尾/跳号/键盘方向键/自动播放、胶片条、
+  单帧 PNG 下载、首尾帧号选段导出 APNG。
 - 交付：`Dockerfile` + `docker-compose.yml`，`docker compose up --build` 即可启动。
 
 ---
@@ -33,19 +39,42 @@
 4. **下载待机图**：任意选中帧下载 `2048×2048`（或源画布尺寸）整幅 RGBA PNG，
    `Content-Disposition: attachment`，文件名含任务与帧号；封面可单独下载。
 5. **独立封面不计入动画帧号**（详见下节“编号约定”）。
-6. **四类硬性错误 + 扩展错误，整片拒收、服务继续**：
+6. **联播短片选段导出（可独立播放的 APNG）**：在选帧页“4. 联播短片导出”卡片
+   填首/尾动画帧号（或用“首尾填当前帧”），后端
+   `GET/POST /api/jobs/<jid>/clip.apng?first=&last=` 按下述规则出片：
+   - **按原顺序收录首尾及中间各帧**，独立封面照旧不计入帧号；帧号越界或
+     首帧晚于尾帧返回 `400 CLIP_BAD_RANGE`，页面提示重选；
+   - 每帧都重封装为**整幅画布 fcTL**（`x_offset=y_offset=0`、整幅宽高、
+     `dispose=NONE/blend=SOURCE`），因此**每帧的整幅 RGBA 都与选帧页已还原
+     画面一致**，即使选段从依赖前帧的局部帧起播，播放器也无需任何前序帧；
+   - **保留各帧延时的原分子分母**（fcTL `delay_num/delay_den` 直接取自上传
+     解析结果，不换算毫秒、不约分）；
+   - 导出前对选段内每张**已存 PNG** 做四类完整性检查：**缺失 / 截断 /
+     CRC 错误 / RGBA 的 SHA-256 与清单不符**，任一失败都带**原动画帧号**
+     返回 `422`（`CLIP_FRAME_MISSING / CLIP_FRAME_TRUNCATED / CLIP_FRAME_CRC /
+     CLIP_FRAME_MISMATCH`），**整段拒发**；同一任务不含坏帧的完好选段
+     （以及其它任务）仍可正常下载；
+   - 短片先在任务目录 `clips/` 临时封装，响应发送完成（含客户端中断）后
+     自动删除，任务目录只长期保留逐帧 PNG 与清单。
+8. **四类硬性错误 + 扩展错误，整片拒收、服务继续**：
    `BAD_SIGNATURE`、`CRC_MISMATCH`（明确到第几个块、类型、偏移、记录/计算 CRC）、
    `RECT_OUT_OF_BOUNDS`（给出矩形与画布边界）、`TRUNCATED`（缺多少字节/缺 IEND/
    帧长度不符），以及 `UNSUPPORTED_FORMAT`、`STRUCTURE`、`DECODE_ERROR`、
    `NO_FILE`、`FILE_TOO_LARGE` 等。拒收时删除本次任务目录并返回 HTTP 422 JSON；
    路由内兜底捕获一切异常，gunicorn worker 不退出，可立刻上传下一份。
-7. **好坏样片生成脚本** `scripts/generate_samples.py`（纯标准库；根目录另有
+9. **好坏样片生成脚本** `scripts/generate_samples.py`（纯标准库；根目录另有
    等价垫片 `generate_samples.py`）：生成任务要求的 **2048×2048、120 动画帧、
    含局部帧与全部还原操作**的主样片、标准 120 帧 APNG、静态封面 PNG、
    8 种坏样片，以及逐帧参考哈希清单 `samples/manifest.json` 和参考帧 PNG。
-8. **端到端自测** `tests/selftest.py`：以与 Docker 相同的 gunicorn 命令拉起服务，
-   跑上传→120 帧逐帧像素比对→来回选帧→下载→8 种坏样片→坏后恢复→静态 PNG→
-   删除任务→RSS 测量，共 35 项断言。
+   另有 `scripts/make_delay_variant.py` 生成**延时变体副本**（见第六节）。
+10. **端到端自测/复现脚本**：
+    - `tests/selftest.py`：以与 Docker 相同的 gunicorn 命令拉起服务，跑上传→
+      120 帧逐帧像素比对→来回选帧→下载→**选段短片导出（范围校验/像素/延时/
+      截断拒发/缺失拒发/完好选段可下载）**→8 种坏样片→坏后恢复→静态 PNG→
+      删除任务→RSS 测量，共 46 项断言；
+    - `scripts/repro_clip_export.py`：任务指定的本地复现脚本，完整复现
+      “延时变体样片 → 导出 21..100 → 截断段末 PNG 复测 → 完好选段可下载 →
+      RSS/TTFB/字节数记录”，结构化结果写入 `clip_repro_result.json`。
 
 ### 封面与帧号约定（重要）
 
@@ -81,15 +110,21 @@ APNG 规范里，文件的 IDAT 默认图就是第 0 个 `fcTL` 帧（静态 PNG
 ├── app/
 │   ├── __init__.py
 │   ├── apng.py                 # APNG 分块/CRC/解码/合成/PNG 编码/缩略图/manifest
+│   ├── clip.py                 # 已存 PNG 完整性校验 + 选段 APNG 短片流式封装
 │   ├── server.py               # Flask 路由、错误处理、gunicorn 入口 app.server:app
 │   └── static/
-│       ├── index.html          # 选帧页
+│       ├── index.html          # 选帧页（含选段短片导出卡片）
 │       ├── style.css
-│       └── app.js              # 上传/选帧/播放/下载交互
+│       └── app.js              # 上传/选帧/播放/下载/短片导出交互
+├── scripts/
+│   ├── generate_samples.py     # 好/坏样片 + 参考哈希生成器（纯标准库）
+│   ├── make_delay_variant.py   # 主样片副本：第 21/22 帧改为不同延时
+│   └── repro_clip_export.py    # 选段短片端到端本地复现 + RSS/TTFB/字节数记录
 ├── tests/
-│   └── selftest.py             # 端到端 + 像素比对 + RSS 自测
+│   └── selftest.py             # 端到端 + 像素比对 + 短片导出 + RSS 自测（46 项）
 ├── samples/                    # 生成的样片与 manifest（gitignore，脚本可重建）
-└── selftest_result.json        # 最近一次自测结构化结果（运行自测后生成）
+├── selftest_result.json        # 最近一次 46 项自测结构化结果
+└── clip_repro_result.json      # 最近一次短片复现结构化结果（运行复现脚本后生成）
 ```
 
 运行期数据：`<APNG_DATA_DIR>/jobs/<job_id>/`，内含
@@ -146,7 +181,14 @@ python3 -m venv .venv
    可点“▶ 播放”按帧延迟轮播；
 6. 点“⬇ 下载待机图 PNG”得到当前帧的整幅 RGBA PNG（棋盘格即透明区域），
    可直接导入旧字幕机。
-7. 若上传坏文件，红色面板显示错误码与中文原因；重新选择文件即可继续。
+7. **导出联播短片**：滚到“4. 联播短片导出”卡片，填首/尾动画帧号（点
+   “首尾填当前帧”可把当前预览帧同时填入首尾），点“⬇ 下载 APNG 短片”。
+   - 帧号越界或首帧晚于尾帧时，卡片内红字提示重选；
+   - 选段内某帧已存 PNG 缺失/截断/CRC/SHA-256 不符时，红色面板报出
+     **原动画帧号**并整段拒发；换一个不含坏帧的完好选段仍可下载；
+   - 下载得到的 `.apng` 每帧都是整幅 RGBA、延时保留原分子分母，
+     可独立循环播放，文件名 `apng-clip-<jid>-anim-<首>-<尾>.apng`。
+8. 若上传坏文件，红色面板显示错误码与中文原因；重新选择文件即可继续。
 
 ---
 
@@ -162,6 +204,7 @@ python3 -m venv .venv
 | GET | `/api/jobs/<jid>/manifest` | 完整清单（含每帧参数、哈希、URL） |
 | GET | `/api/jobs/<jid>/frame/<index>.png` | 按 APNG 全序列 0 基索引取整幅还原图；`?dl=1` 触发下载 |
 | GET | `/api/jobs/<jid>/picker/<frame_no>.png` | 按选帧编号（封面规则后的 1..N）取图；`?dl=1` |
+| GET/POST | `/api/jobs/<jid>/clip.apng?first=&last=` | **选段 APNG 短片导出**：首/尾动画帧号（含两端）。成功 200 `image/apng` 附件；范围非法 400 `CLIP_BAD_RANGE`；已存 PNG 缺失/截断/CRC/SHA-256 不符 422 并带 `frame_no`，整段拒发 |
 | GET | `/api/jobs/<jid>/cover.png` | 独立封面（索引 0） |
 | GET | `/api/jobs/<jid>/thumb/<index>.png` | 320px 缩略图 |
 | DELETE | `/api/jobs/<jid>` | 删除任务及其磁盘文件 |
@@ -208,6 +251,25 @@ python3 scripts/generate_samples.py [--output samples] [--frames 120] [--size 20
 | `bad_truncated_data.apng` | 截在第一个 fdAT 数据块中间 |
 | `bad_interlaced.apng` | IHDR interlace 置 1（**重算 CRC**） |
 
+### 延时变体样片（短片导出专用）
+
+```bash
+python3 scripts/make_delay_variant.py [--samples samples]
+```
+
+在**不改动主样片像素**的前提下，复制 `good_intro.apng` 为
+`good_intro_delay2122.apng`，仅把**第 21、22 个动画帧**的 fcTL 延时改成
+互不相同、且刻意使用非 100 分母的两组分子/分母（重算 CRC），并生成
+`manifest_delay2122.json`（像素 SHA-256 与主样片完全一致）：
+
+| 动画帧 | 原延时 | 变体延时 | 等价毫秒 |
+|---|---|---|---|
+| 21 | 1/100 | **3/250** | 12 ms |
+| 22 | 1/100 | **7/500** | 14 ms |
+| 其余 118 帧 | 1/100 | 不变 | 10 ms |
+
+用非 100 分母是为了验证短片**保留的是原分子/分母本身**，而不是只保留毫秒值。
+
 ---
 
 ## 七、自测与实测结果
@@ -215,41 +277,68 @@ python3 scripts/generate_samples.py [--output samples] [--frames 120] [--size 20
 自测命令（在已安装 `requirements.txt` 与 `requirements-test.txt` 的 venv 中）：
 
 ```bash
-.venv/bin/python tests/selftest.py            # 使用 samples/ 现有样片
+.venv/bin/python tests/selftest.py            # 使用 samples/ 现有样片（46 项）
 .venv/bin/python tests/selftest.py --regen    # 先重新生成样片
+.venv/bin/python scripts/repro_clip_export.py # 选段短片任务指定复现脚本（22 项）
 ```
 
+### 7.1 全量自测（46 项）
+
 最近一次完整运行（最终代码树，gunicorn `-k gthread -w 1 --threads 4`，
-与 Docker CMD 相同）结果：**35/35 项通过，退出码 0**；结构化结果见
-`selftest_result.json`。关键实测：
+与 Docker CMD 相同）结果：**46/46 项通过，退出码 0**；结构化结果见
+`selftest_result.json`。原有 35 项能力全部保持，新增 11 项短片断言
+（范围校验、acTL/帧数、整幅 fcTL、RGBA 哈希、延时分子分母、截断/缺失
+拒发报帧号、完好选段可下载、Pillow 独立解码）。关键实测：
 
 | 项目 | 实测结果 |
 |---|---|
 | 服务启动/健康检查/首页/静态 JS/`/upload` 别名 | 全部通过（gunicorn 1s 内就绪） |
-| 主样片上传解析（121 fcTL、2048²） | HTTP 200，服务端处理 **18.5 s**（本机 12 核容器） |
+| 主样片上传解析（121 fcTL、2048²） | HTTP 200，服务端处理 **18.4–19.3 s**（本机 12 核容器） |
 | 清单计数 | `all_frames=121`、`picker_frames=120`、`cover.index=0`、`cover_excluded=True`；帧号 1..120 ↔ 索引 1..120 |
-| **120 个动画帧下载后像素比对** | 用 Pillow 解码下载 PNG 为 RGBA，与 `samples/manifest.json` 中**独立参考合成器**的逐帧 SHA-256 比对：**0 个不一致**；120 次下载+解码耗时 8.2–9.1 s |
-| 封面像素比对 | 与参考封面哈希一致，2048×2048 RGBA |
+| **120 个动画帧下载后像素比对** | 用 Pillow 解码下载 PNG 为 RGBA，与 `samples/manifest.json` 中**独立参考合成器**的逐帧 SHA-256 比对：**0 个不一致** |
 | 来回选帧序列 `1→120→2→119→30→90→60→48→1→120→42→7→119` | 全部 200 且像素哈希正确 |
-| 下载响应 | `Content-Disposition: attachment; filename=apng-frame-<jid>-anim-042.png`，PNG 签名正确 |
-| 缩略图 | 320×320 RGBA |
-| 8 种坏样片 | 全部 HTTP 422、`ok=false`，错误码分别为 `BAD_SIGNATURE / CRC_MISMATCH×2 / RECT_OUT_OF_BOUNDS / TRUNCATED×3 / UNSUPPORTED_FORMAT`，中文原因含“签名/CRC/越界/截断/隔行” |
-| 坏文件后服务延续 | 8 个坏样片连续拒收后，再次上传主样片 200（18.3 s）；普通 `plain_cover.png` 200 且像素一致；DELETE 任务后清单 404 |
-| 404/越界 | 未知任务、越界帧索引均返回 JSON 404 |
-| **服务进程峰值 RSS** | gunicorn **worker VmHWM = 108.8 MiB**（`/api/runtime` 自报同为 108.8；前两次完整运行 109.2 / 108.9），worker 当前 VmRSS ≈ 64 MiB；master VmHWM ≈ 22.6 MiB。**≤ 160 MiB 预算，余量约 51 MiB**（多次独立完整运行稳定在 109 MiB 上下） |
+| **短片范围校验** | 越界（0、121）/首帧晚于尾帧（80→60）/非整数 → 全部 `400 CLIP_BAD_RANGE` |
+| **短片 21..100（主样片）** | acTL 80 帧、num_plays=0；每帧整幅 2048² fcTL（x/y=0、SOURCE/NONE）；80 帧 RGBA SHA-256 与选帧页画面/清单**逐帧一致**；延时分子分母逐帧保留；Pillow 识别 `n_frames=80` |
+| **截断/缺失拒发** | 截断段末 PNG（帧 100）→ `422 CLIP_FRAME_TRUNCATED` 且 `frame_no=100`；删除帧 50 PNG → `422 CLIP_FRAME_MISSING` 且 `frame_no=50`；CRC 损坏→`CLIP_FRAME_CRC`、像素调包→`CLIP_FRAME_MISMATCH` 均报对应帧号 |
+| **完好选段不受影响** | 同任务 21..99（不含坏帧）在拒发后仍 200 下载，79 帧像素/延时正确 |
+| 8 种坏样片 | 全部 HTTP 422，错误码 `BAD_SIGNATURE / CRC_MISMATCH×2 / RECT_OUT_OF_BOUNDS / TRUNCATED×3 / UNSUPPORTED_FORMAT` |
+| 坏文件后服务延续 | 8 个坏样片连续拒收后，再次上传主样片 200；普通 PNG 200 且像素一致；DELETE 后清单 404 |
+| **服务进程峰值 RSS（含短片导出）** | gunicorn **worker VmHWM = 136.0 MiB**（`/api/runtime` 同值），**≤ 160 MiB 预算，余量约 24 MiB**；不含短片导出的常规流程仍约 109 MiB |
+
+### 7.2 任务指定复现脚本（22 项，`scripts/repro_clip_export.py`）
+
+完整复现“**延时变体副本（21/22 帧不同延时）→ 导出 21..100 → 截断段末
+已存 PNG 复测 → 完好选段可下载 → 两次导出 RSS / 好片 TTFB / 文件字节数**”，
+最近一次结果 **22/22 通过**，结构化结果见 `clip_repro_result.json`：
+
+| 指标 | 实测值 |
+|---|---|
+| 好片选段 21..100 | HTTP 200 `image/apng`，文件名 `apng-clip-<jid>-anim-021-100.apng` |
+| **好片文件字节数** | **6,118,996 字节（约 5.84 MiB）**，80 帧 |
+| **好片首字节等待时间 TTFB** | **9.30 s（同机多次 9.3–9.9 s）**——含服务端逐帧校验+整幅重封装的完整处理时间，封装完成后才发首字节 |
+| 第 21/22 帧延时 | 短片中分别为 **3/250、7/500**，与变体源 fcTL 完全一致；其余帧 1/100 |
+| 80 帧 RGBA | 与选帧页 PNG 端点、`manifest_delay2122.json` 三方 SHA-256 全一致；首帧（原 320×320 局部帧）切成静态 PNG 可被 Pillow 独立解码为 2048² |
+| 截断段末 PNG（帧 100，去尾 120 字节） | 同选段重导 → `422 CLIP_FRAME_TRUNCATED`、`frame_no=100`，整段拒发 |
+| 同任务完好选段 21..99 | 拒发后仍 200，79 帧像素/延时正确；仅含坏帧的 100..100 单帧选段同样拒发并报 100 |
+| **两次导出期间峰值 RSS** | **127.4 MiB（采样 VmHWM，/api/runtime=127.4）≤ 160 MiB**，余量约 32.6 MiB |
+
+> TTFB 说明：本实现先在服务端把选段**全部帧校验并封装到临时文件**、确认无坏帧
+> 后才开始发响应字节，因此 TTFB 等于“校验+封装”的处理时长（约 9.3 s/80 帧），
+> 而文件本身仅约 5.8 MiB；这样能保证客户端要么收到完整好片，要么收到明确的
+> 422 拒发 JSON，不会收到半截 APNG。
 
 解析器单进程基准（不含 Flask）：处理主样片约 19 s、`ru_maxrss` 峰值
 约 66–82 MiB（随 PNG 编码缓冲优化略有变化）。
 
-**第三方库交叉验证**：Pillow 11.3 能识别主样片 `n_frames=121`；对
-封面、贴边 SOURCE 帧、关键帧（索引 0/1/30/120），Pillow 解出的画面与本服务
-输出**逐像素 0 差异**。对少数半透明 OVER 帧，Pillow 自带 APNG 合成走
-`paste(..., mask=RGBA)` 的近似路径，结果 alpha 停留在源帧 alpha（例如不透明
-封面之上的半透明徽章处仍为 215 而非规范 source-over 应得的 255）；
-本服务采用规范的非预乘 source-over 整数公式，并与 `generate_samples.py`
-中**另写的一套参考合成器**在全部 241 帧（主样片 121 + 标准样片 120）上
-哈希完全一致，因此以规范实现与独立参考为准。ImageMagick 6 此构建的
-APNG coder 仅导出默认帧，未作为合成依据。
+**第三方库交叉验证**：Pillow 11.3 能识别主样片 `n_frames=121`、导出短片
+`n_frames=80`；对封面、贴边 SOURCE 帧、关键帧（索引 0/1/30/120），Pillow
+解出的画面与本服务输出**逐像素 0 差异**。对少数半透明 OVER 帧，Pillow 自带
+APNG 合成走 `paste(..., mask=RGBA)` 的近似路径，结果 alpha 停留在源帧 alpha
+（例如不透明封面之上的半透明徽章处仍为 215 而非规范 source-over 应得的 255）；
+本服务采用规范的非预乘 source-over 整数公式，并与 `generate_samples.py` 中
+**另写的一套参考合成器**在全部 241 帧（主样片 121 + 标准样片 120）上哈希完全
+一致，因此以规范实现与独立参考为准。ImageMagick 6 此构建的 APNG coder
+仅导出默认帧，未作为合成依据。
 
 ---
 
@@ -262,8 +351,13 @@ APNG coder 仅导出默认帧，未作为合成依据。
   `jobs/<jid>/frames/`，选帧/下载由 Flask `send_from_directory` 走文件发送；
 - 上传用 `FileStorage.save` 分块落盘，不 `read()` 整个文件；
 - 缩略图逐像素最近邻生成（输出仅 320²），不引入 numpy/Pillow 运行时；
+- **短片导出同样流式控内存**：已存 PNG 用 `decompressobj` 逐行解压、凑够一行
+  即就地反滤波并搬入紧凑 RGBA 缓冲（只保留行级尾部 + 上一还原行 + 一张画布，
+  不再同时持有 idat/整幅解压/反滤波/紧凑 RGBA 四份大缓冲）；APNG 重新压缩时
+  首帧 IDAT 仅暂存压缩后数据（数百 KiB），后续帧每 1 MiB 写一个 fdAT 落盘，
+  80 帧短片导出期间 worker 峰值仅约 127 MiB；
 - 运行镜像只装 Flask+gunicorn（无 Pillow/numpy），gunicorn 单 worker、
-  `MALLOC_ARENA_MAX=2`；实测 worker 峰值 109.2 MiB。
+  `MALLOC_ARENA_MAX=2`；实测常规流程 worker 峰值约 109 MiB、含短片导出约 127–136 MiB。
 
 ---
 
@@ -271,39 +365,67 @@ APNG coder 仅导出默认帧，未作为合成依据。
 
 1. **本开发沙箱没有 Docker CLI / daemon（也无 sudo）**，因此未能在本机实际执行
    `docker compose up --build`；已用与 Dockerfile CMD **完全相同的 gunicorn 参数**
-   在 Python 3.11.2 + 锁定依赖的 venv 中完成全链路自测（35/35、RSS 达标）。
+   在 Python 3.11.2 + 锁定依赖的 venv 中完成全链路自测（`tests/selftest.py`
+   46/46、`scripts/repro_clip_export.py` 22/22，RSS 均达标）。
    交付到带 Docker 的评测机后，建议先跑 `docker compose up --build` 复验镜像构建
-   与健康检查（Dockerfile 仅使用官方 `python:3.11-slim` 与 PyPI 依赖）。
+   与健康检查（Dockerfile 仅使用官方 `python:3.11-slim` 与 PyPI 依赖，
+   新增脚本随 `COPY scripts ./scripts` 自动进入镜像，无需改 Dockerfile）。
 2. 输入画像严格限定为**非隔行 8 位 RGBA**；8 位 RGB/索引色/灰度或 Adam7 隔行会被
    明确拒收（样片 `bad_interlaced.apng` 覆盖隔行路径）。如需兼容 RGB，可在
    IHDR 校验后把 `color_type=2` 行按 3 字节解码并扩成 RGBA（改动集中在
    `process_apng` 的期望长度与反滤波 bpp）。
-3. 上传解析为**同步**处理：主样片约 19 s（评测机 CPU 若更慢可能更长），
-   gunicorn timeout 设为 600 s，前端 XHR 超时 10 分钟并显示处理提示；
-   若后续要支持更大/更多样片，可改为“上传即返回 job_id + 后台线程 +
-   `/api/jobs/<jid>/status` 轮询”。
-4. 服务无鉴权/多租户/上传配额（仅有 300 MiB 大小上限）；任务文件保存在
+3. 上传解析与短片封装均为**同步**处理：主样片上传约 19 s、80 帧短片导出约 9 s
+   （评测机 CPU 若更慢可能更长），gunicorn timeout 设为 600 s，前端超时
+   10 分钟；若后续要支持更大/更多样片，可改为“后台线程 +
+   `/api/jobs/<jid>/status` 轮询”或分块流式响应。
+4. 短片采用“**先整段校验+封装到临时文件，再发响应**”策略，客户端要么收到完整
+   好片、要么收到 422 拒发 JSON，不会收到半截 APNG；代价是好片 TTFB 包含完整
+   封装时间（80 帧约 9.3 s）。临时短片响应结束即删，不长期占盘。
+5. 服务无鉴权/多租户/上传配额（仅有 300 MiB 大小上限）；任务文件保存在
    Compose 命名卷，可通过 `DELETE /api/jobs/<jid>` 清理或 `docker compose down -v` 清空。
-5. 本环境无可用浏览器二进制，未做真实浏览器自动化点击；前端已通过
-   `node --check` 语法检查、静态资源 200 与后端 API 全流程联调。
-6. `cvMn` 封面标记是本项目为“独立封面不计入帧号”引入的私有约定块；
+6. 本环境无可用浏览器二进制，未做真实浏览器自动化点击；前端已通过
+   `node --check` 语法检查、静态资源 200 与后端 API 全流程联调（短片卡片的
+   范围预校验、blob 下载、错误面板逻辑均在 `app/static/app.js`，无外部依赖）。
+7. `cvMn` 封面标记是本项目为“独立封面不计入帧号”引入的私有约定块；
    不带标记的标准 APNG 按全部 fcTL 帧编号（见第一节说明）。
 
 ---
 
 ## 十、完工核对（本次改动文件）
 
-新增/修改（均在 `/workspace`，git 工作区当前未提交，按约定未自动 commit）：
+本次在原有选帧服务基础上**新增选段 APNG 短片导出能力**（均在 `/workspace`，
+git 工作区未自动 commit）：
 
-- `app/apng.py`：APNG 解析、CRC、校验、反滤波、合成、PNG/缩略图编码、manifest；
-- `app/server.py`：Flask 应用、全部路由、JSON 错误、RSS 接口、gunicorn 入口；
-- `app/static/index.html`、`app/static/style.css`、`app/static/app.js`：选帧网页；
-- `scripts/generate_samples.py`、`generate_samples.py`：好坏样片生成器与垫片；
-- `tests/selftest.py`：35 项端到端自测；
-- `Dockerfile`、`docker-compose.yml`、`.dockerignore`、`.gitignore`；
-- `requirements.txt`、`requirements-test.txt`；
-- `samples/`（生成的 11 个样片 + `manifest.json` + 参考帧，可用脚本重建）、
-  `selftest_result.json`（自测结果）。
+**新增**
 
-自测复现：`.venv/bin/python tests/selftest.py`（应输出 `35/35 通过`、
-`峰值 RSS 约 109 MiB`；最近一次结果见 `selftest_result.json`）。
+- `app/clip.py`：已存 PNG 四类完整性校验（缺失/截断/CRC/RGBA SHA-256，带原
+  动画帧号）+ 流式 APNG 短片封装（整幅 fcTL、原延时分子分母、首帧唯一 IDAT、
+  后续帧多 fdAT、临时文件失败即清）；
+- `scripts/make_delay_variant.py`：主样片副本，第 21/22 帧改为不同延时
+  （3/250、7/500），输出 `good_intro_delay2122.apng` 与 `manifest_delay2122.json`；
+- `scripts/repro_clip_export.py`：任务指定的本地复现脚本（22 项，含两次导出
+  RSS、好片 TTFB、文件字节数、截断复测、完好选段可下载），结果写
+  `clip_repro_result.json`。
+
+**修改**
+
+- `app/server.py`：新增 `GET/POST /api/jobs/<jid>/clip.apng` 路由、范围 400 /
+  存储损坏 422 错误、请求结束临时文件清理（`g._cleanups` + 固定 after_request）；
+- `app/static/index.html`、`app/static/style.css`、`app/static/app.js`：
+  “联播短片导出”卡片（首尾帧号输入、范围预校验、blob 下载、错误面板）；
+- `tests/selftest.py`：在原 35 项基础上新增 11 项短片断言（共 46 项）与纯标准
+  库 APNG 解析辅助；
+- `.gitignore`：忽略新增的复现/注入测试数据目录与 `clip_repro_result.json`；
+- `README.md`：功能、API、样片、实测结果、内存与待补项更新。
+
+**生成产物（脚本可重建，均被 .gitignore 忽略）**
+
+- `samples/good_intro_delay2122.apng`、`samples/manifest_delay2122.json`；
+- `selftest_result.json`（46 项自测）、`clip_repro_result.json`（22 项复现）。
+
+自测复现：
+
+```bash
+.venv/bin/python tests/selftest.py             # 46/46，含短片导出，峰值约 136 MiB
+.venv/bin/python scripts/repro_clip_export.py  # 22/22，两次导出峰值 127.4 MiB
+```

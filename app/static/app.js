@@ -190,6 +190,7 @@ function renderJob(job) {
 
   buildStrip();
   showAnim(0, { scroll: false });
+  initClipForm(job);
   $("workspace").scrollIntoView({ behavior: "smooth", block: "start" });
   refreshRss();
 }
@@ -375,6 +376,90 @@ $("play-btn").addEventListener("click", () => {
     state.playTimer = setTimeout(tick, delay);
   };
   tick();
+});
+
+// ---------------------------------------------------------------- 选段短片导出
+function hideClipError() { $("clip-error").hidden = true; }
+
+function showClipError(err) {
+  $("clip-error").hidden = false;
+  $("clip-error-code").textContent = err.code || "CLIP_ERROR";
+  const frameTip = (err.frame_no != null) ? `（原动画帧号 #${err.frame_no}）` : "";
+  $("clip-error-msg").textContent = frameTip + (err.message || "短片导出失败");
+}
+
+function initClipForm(job) {
+  const total = state.picker.length;
+  $("clip-first").min = String(1);
+  $("clip-last").min = String(1);
+  $("clip-first").max = String(total);
+  $("clip-last").max = String(total);
+  $("clip-total").textContent = `/ ${total}`;
+  if (!$("clip-first").value || Number($("clip-first").value) > total) $("clip-first").value = 1;
+  if (!$("clip-last").value || Number($("clip-last").value) > total) $("clip-last").value = total;
+  hideClipError();
+}
+
+$("clip-use-current").addEventListener("click", () => {
+  if (!state.picker.length) return;
+  const no = state.picker[state.cur].frame_no;
+  $("clip-first").value = no;
+  $("clip-last").value = no;
+  hideClipError();
+  toast(`已把首尾帧都填为当前动画帧 #${no}`);
+});
+
+$("clip-btn").addEventListener("click", async () => {
+  if (!state.job) return;
+  hideClipError();
+  const jid = state.job.job_id;
+  const total = state.picker.length;
+  const first = parseInt($("clip-first").value, 10);
+  const last = parseInt($("clip-last").value, 10);
+
+  if (!Number.isFinite(first) || !Number.isFinite(last)
+      || first < 1 || last < 1 || first > total || last > total) {
+    showClipError({ code: "CLIP_BAD_RANGE",
+      message: `帧号越界：首帧/尾帧必须是 1..${total} 之间的整数，请重新选择。` });
+    return;
+  }
+  if (first > last) {
+    showClipError({ code: "CLIP_BAD_RANGE",
+      message: `首帧 #${first} 晚于尾帧 #${last}，请重新选择（首帧不得晚于尾帧）。` });
+    return;
+  }
+
+  const btn = $("clip-btn");
+  btn.disabled = true;
+  const oldText = btn.textContent;
+  btn.textContent = "逐帧校验并封装中…";
+  try {
+    const url = `/api/jobs/${jid}/clip.apng?first=${first}&last=${last}`;
+    const resp = await fetch(url, { method: "GET" });
+    const ctype = resp.headers.get("Content-Type") || "";
+    if (!resp.ok || ctype.includes("application/json")) {
+      let err = { code: `HTTP_${resp.status}`, message: `服务器返回 ${resp.status}` };
+      try { const body = await resp.json(); if (body && body.error) err = body.error; } catch (e) { /* ignore */ }
+      showClipError(err);
+      return;
+    }
+    const blob = await resp.blob();
+    const a = document.createElement("a");
+    const objUrl = URL.createObjectURL(blob);
+    a.href = objUrl;
+    a.download = `apng-clip-${jid}-anim-${String(first).padStart(3, "0")}-${String(last).padStart(3, "0")}.apng`;
+    a.rel = "noopener";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(objUrl), 4000);
+    toast(`短片已生成：动画帧 #${first}–#${last}，共 ${last - first + 1} 帧`);
+  } catch (e) {
+    showClipError({ code: "NETWORK", message: `无法连接选帧服务：${e.message}` });
+  } finally {
+    btn.disabled = false;
+    btn.textContent = oldText;
+  }
 });
 
 // ---------------------------------------------------------------- Toast

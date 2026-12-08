@@ -120,6 +120,35 @@
       </div>
       <div class="filmstrip" id="filmstrip" role="listbox" aria-label="帧列表"></div>
     </div>
+
+    <!-- 选段导出 APNG 短片 -->
+    <div class="card clip-card" id="clip-card">
+      <div class="clip-head">
+        <h2>4. 联播短片导出（可独立播放的 APNG）</h2>
+        <span class="strip-hint">按原顺序收录首尾及中间各帧；独立封面不计入帧号；每帧延时保留原分子/分母</span>
+      </div>
+      <div class="clip-form">
+        <label class="clip-field">首动画帧号
+          <input type="number" id="clip-first" min="1" value="1" inputmode="numeric">
+        </label>
+        <span class="clip-dash">—</span>
+        <label class="clip-field">尾动画帧号
+          <input type="number" id="clip-last" min="1" value="1" inputmode="numeric">
+        </label>
+        <span class="clip-total" id="clip-total">/ 120</span>
+        <button class="btn btn-primary btn-clip" id="clip-btn">⬇ 下载 APNG 短片</button>
+        <button class="btn btn-ghost" id="clip-use-current" type="button">首尾填当前帧</button>
+      </div>
+      <p class="download-note" id="clip-note">
+        短片每帧都是整幅 RGBA 画面，即使从依赖前帧的局部帧起播也能独立播放；
+        导出前会逐帧复核已存 PNG（缺失/截断/CRC/SHA-256），任一帧异常都会报出原动画帧号并整段拒发。
+      </p>
+      <div class="alert alert-error" id="clip-error" hidden>
+        <div class="alert-title">❌ 短片未生成（选段已整段拒发）</div>
+        <div class="alert-code" id="clip-error-code"></div>
+        <div class="alert-msg" id="clip-error-msg"></div>
+      </div>
+    </div>
   </section>
 </main>
 

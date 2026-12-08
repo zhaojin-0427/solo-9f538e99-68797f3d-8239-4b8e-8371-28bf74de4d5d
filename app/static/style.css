@@ -210,6 +210,20 @@ body {
 .tile .tile-op { position: absolute; top: 10px; right: 10px; font-size: 10px;
   background: rgba(0, 0, 0, .6); color: #9fd8ff; padding: 2px 5px; border-radius: 6px; }
 
+/* ---------- 选段短片导出 ---------- */
+.clip-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.clip-form { display: flex; align-items: center; gap: 12px; margin-top: 12px; flex-wrap: wrap; }
+.clip-field { display: flex; align-items: center; gap: 8px; font-size: 13.5px; color: var(--muted); }
+.clip-field input {
+  width: 92px; padding: 10px 8px; border-radius: 9px; border: 1px solid var(--border);
+  background: #0c1326; color: var(--text); font-size: 15px; text-align: center;
+}
+.clip-field input:focus { outline: none; border-color: var(--primary); }
+.clip-dash { color: var(--muted); font-size: 18px; }
+.clip-total { color: var(--muted); font-size: 13px; }
+.btn-clip { padding: 11px 20px; }
+#clip-error { margin-top: 14px; }
+
 /* ---------- 页脚 / toast ---------- */
 .footer {
   border-top: 1px solid var(--border); padding: 14px 28px; color: var(--muted);

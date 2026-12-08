@@ -16,9 +16,11 @@ import io
 import json
 import os
 import socket
+import struct
 import subprocess
 import sys
 import time
+import zlib
 from pathlib import Path
 
 import requests
@@ -91,6 +93,56 @@ def png_raw_sha(content: bytes) -> tuple[str, tuple[int, int], str]:
     im.load()
     rgba = im.convert("RGBA")
     return hashlib.sha256(rgba.tobytes()).hexdigest(), rgba.size, im.mode
+
+
+def parse_clip_apng(data: bytes) -> dict:
+    """纯标准库解析导出的 APNG 短片，返回 acTL 与每帧整幅 RGBA（独立于服务端代码）。"""
+    assert data[:8] == b"\x89PNG\r\n\x1a\n", "短片不是 PNG/APNG 签名"
+    off = 8
+    num_frames = num_plays = None
+    raw_frames: list[dict] = []
+    cur: dict | None = None
+    saw_iend = False
+    while off + 8 <= len(data):
+        ln = struct.unpack(">I", data[off:off + 4])[0]
+        typ = data[off + 4:off + 8]
+        body = data[off + 8:off + 8 + ln]
+        assert struct.unpack(">I", data[off + 8 + ln:off + 12 + ln])[0] \
+            == (zlib.crc32(typ + body) & 0xFFFFFFFF), f"短片块 {typ} CRC 不符"
+        off += 12 + ln
+        if typ == b"acTL":
+            num_frames, num_plays = struct.unpack(">II", body)
+        elif typ == b"fcTL":
+            seq, fw, fh, fx, fy, dn, dd, disp, blend = \
+                struct.unpack(">IIIIIHHBB", body)
+            cur = {"seq": seq, "width": fw, "height": fh, "x": fx, "y": fy,
+                   "delay_num": dn, "delay_den": dd,
+                   "dispose_op": disp, "blend_op": blend, "zlib": bytearray()}
+            raw_frames.append(cur)
+        elif typ == b"IDAT":
+            assert cur is not None
+            cur["zlib"].extend(body)
+        elif typ == b"fdAT":
+            assert cur is not None
+            cur["zlib"].extend(body[4:])  # 跳过 4 字节帧序列号
+        elif typ == b"IEND":
+            saw_iend = True
+            break
+    assert saw_iend, "短片缺 IEND"
+
+    frames = []
+    for rf in raw_frames:
+        raw = zlib.decompress(bytes(rf["zlib"]))
+        fw, fh = rf["width"], rf["height"]
+        assert len(raw) == fh * (fw * 4 + 1), "短片帧像素长度不符"
+        rgba = bytearray(fw * fh * 4)
+        stride_src = fw * 4 + 1
+        for y in range(fh):
+            s = y * stride_src + 1
+            d = y * fw * 4
+            rgba[d:d + fw * 4] = raw[s:s + fw * 4]
+        frames.append({k: v for k, v in rf.items() if k != "zlib"} | {"rgba": bytes(rgba)})
+    return {"num_frames": num_frames, "num_plays": num_plays, "frames": frames}
 
 
 def main() -> int:
@@ -257,6 +309,99 @@ def main() -> int:
         check("越界帧索引返回 404 JSON", r.status_code == 404 and r.json()["ok"] is False)
         r = session.get(base + "/api/jobs/deadbeefdead/manifest", timeout=30)
         check("未知任务返回 404 JSON", r.status_code == 404 and r.json()["error"]["code"] == "NOT_FOUND")
+
+        # ------------------------------------------------- 选段 APNG 短片导出
+        clip_url = base + f"/api/jobs/{jid}/clip.apng"
+
+        # 范围校验：越界 / 首帧晚于尾帧 / 非整数
+        range_cases = [
+            {"first": 0, "last": 10}, {"first": 1, "last": 121},
+            {"first": 80, "last": 60}, {"first": "x", "last": 10},
+        ]
+        range_bad = []
+        for params in range_cases:
+            rr = session.get(clip_url, params=params, timeout=30)
+            body = rr.json() if rr.content else {}
+            if not (rr.status_code == 400 and (body.get("error") or {}).get("code")
+                    == "CLIP_BAD_RANGE"):
+                range_bad.append((params, rr.status_code))
+        check("短片帧号越界/首帧晚于尾帧/非整数 → 400 CLIP_BAD_RANGE",
+              not range_bad, f"bad={range_bad}")
+
+        # 好片：选 21..100，独立解析 APNG 并逐帧核对 RGBA/延时
+        rr = session.get(clip_url, params={"first": 21, "last": 100},
+                         timeout=(10, 600))
+        check("好片选段 21..100 返回 200 image/apng 附件",
+              rr.status_code == 200 and "image/apng" in rr.headers.get("Content-Type", "")
+              and "attachment" in rr.headers.get("Content-Disposition", ""),
+              f"status={rr.status_code} bytes={len(rr.content)}")
+        clip_info = parse_clip_apng(rr.content) if rr.ok else {"frames": []}
+        check("短片 acTL 声明 80 帧且实际解析 80 帧、num_plays=0",
+              clip_info.get("num_frames") == 80 and len(clip_info["frames"]) == 80
+              and clip_info.get("num_plays") == 0,
+              f"declared={clip_info.get('num_frames')} actual={len(clip_info['frames'])}")
+        check("短片每帧整幅 2048²（x/y=0、SOURCE/NONE），可独立播放",
+              all(f["width"] == 2048 and f["height"] == 2048 and f["x"] == 0
+                  and f["y"] == 0 and f["blend_op"] == 0 and f["dispose_op"] == 0
+                  for f in clip_info["frames"]), "80 帧全部整幅 fcTL")
+        src_picker = {f["frame_no"]: f for f in job.get("picker_frames", [])}
+        clip_pixel_bad, clip_delay_bad = [], []
+        for pos, f in enumerate(clip_info["frames"]):
+            no = 21 + pos
+            sha = hashlib.sha256(f["rgba"]).hexdigest()
+            if sha != exp_head["frames"][no - 1]["sha256_raw_rgba"]:
+                clip_pixel_bad.append(no)
+            src = src_picker.get(no, {})
+            if (f["delay_num"], f["delay_den"]) != (src.get("delay_num"),
+                                                    src.get("delay_den")):
+                clip_delay_bad.append(no)
+        check("短片 80 帧 RGBA SHA-256 与选帧页还原画面逐帧一致",
+              not clip_pixel_bad, f"mismatch={clip_pixel_bad[:3]}")
+        check("短片逐帧延时保留原 delay_num/delay_den",
+              not clip_delay_bad, f"bad={clip_delay_bad[:3]}")
+        try:
+            im = Image.open(io.BytesIO(rr.content))
+            check("Pillow 可独立打开短片且识别 80 帧",
+                  getattr(im, "n_frames", 1) == 80, f"n_frames={getattr(im, 'n_frames', 1)}")
+        except Exception as exc:
+            check("Pillow 可独立打开短片且识别 80 帧", False, str(exc))
+
+        # 损坏注入：截断段末已存 PNG（动画帧 100），整段拒发并报帧号 100
+        job_dir_path = ROOT / ".selftest-data" / "jobs" / jid
+        target_png = job_dir_path / src_picker[100]["png"]
+        original_bytes = target_png.read_bytes()
+        target_png.write_bytes(original_bytes[:-120])
+        try:
+            rr = session.get(clip_url, params={"first": 21, "last": 100},
+                             timeout=(10, 600))
+            err = (rr.json() or {}).get("error", {}) if rr.content else {}
+            check("截断段末 PNG 后整段拒发（422，截断/CRC 类）",
+                  rr.status_code == 422 and err.get("code") in
+                  ("CLIP_FRAME_TRUNCATED", "CLIP_FRAME_CRC"),
+                  f"status={rr.status_code} code={err.get('code')}")
+            check("拒发错误报出原动画帧号 100", err.get("frame_no") == 100,
+                  f"frame_no={err.get('frame_no')}")
+            # 同一任务完好选段仍可下载
+            rr2 = session.get(clip_url, params={"first": 21, "last": 99},
+                              timeout=(10, 600))
+            check("同一任务完好选段 21..99 仍可下载",
+                  rr2.status_code == 200 and "image/apng" in rr2.headers.get("Content-Type", ""),
+                  f"status={rr2.status_code}")
+        finally:
+            target_png.write_bytes(original_bytes)
+
+        # 缺失注入：删掉一张已存 PNG，整段拒发并报对应帧号（测完恢复）
+        miss_png = job_dir_path / src_picker[50]["png"]
+        held = miss_png.read_bytes()
+        miss_png.unlink()
+        try:
+            rr = session.get(clip_url, params={"first": 40, "last": 60}, timeout=60)
+            err = (rr.json() or {}).get("error", {}) if rr.content else {}
+            check("已存 PNG 缺失 → 422 CLIP_FRAME_MISSING 且报帧号 50",
+                  rr.status_code == 422 and err.get("code") == "CLIP_FRAME_MISSING"
+                  and err.get("frame_no") == 50, f"status={rr.status_code} err={err.get('code')}")
+        finally:
+            miss_png.write_bytes(held)
 
         # ------------------------------------------------- 坏样片拒收 + 服务延续
         bad_cases = [
